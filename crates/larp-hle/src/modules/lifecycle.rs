@@ -165,8 +165,9 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let (width, height) = adjust_client_size(parent, ex_style, style, menu, width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (the size adjusted and fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -191,8 +192,9 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let (width, height) = adjust_client_size(parent, ex_style, style, menu, width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (the size adjusted and fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -200,6 +202,45 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+/// Expands a top-level windowed title window's requested client size
+/// (`width` x `height`, e.g. `1920x1080`) into the matching outer window
+/// rectangle via `AdjustWindowRectEx`, matching `larp_gpu::host::make_window`.
+/// Borderless/popup windows (`WS_POPUP`), child windows, and default/non-positive
+/// sizes are left untouched; [`fit`] still clamps the adjusted outer size on
+/// smaller displays.
+fn adjust_client_size(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    menu: HMENU,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    if !parent.is_null()
+        || width <= 0
+        || height <= 0
+        || (style & (wm::WS_CHILD | wm::WS_POPUP)) != 0
+        || (style & (wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_BORDER)) == 0
+    {
+        return (width, height);
+    }
+    let mut rect = RECT { left: 0, top: 0, right: width, bottom: height };
+    // SAFETY: `rect` is a valid mutable `RECT` for Win32 `AdjustWindowRectEx`.
+    let ok = unsafe {
+        wm::AdjustWindowRectEx(&raw mut rect, style, i32::from(!menu.is_null()), ex_style)
+    };
+    if ok == 0 {
+        return (width, height);
+    }
+    let adjusted_w = rect.right.saturating_sub(rect.left);
+    let adjusted_h = rect.bottom.saturating_sub(rect.top);
+    if adjusted_w > 0 && adjusted_h > 0 {
+        (adjusted_w, adjusted_h)
+    } else {
+        (width, height)
+    }
 }
 
 /// A console title sizes its window to its render target (
@@ -614,6 +655,51 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+
+    #[test]
+    fn adjust_client_size_expands_overlapped_window_and_skips_popup_or_child() {
+        let null_hwnd = std::ptr::null_mut();
+        let null_menu = std::ptr::null_mut();
+        // Borderless / popup, child, and CW_USEDEFAULT stay untouched.
+        assert_eq!(
+            adjust_client_size(null_hwnd, 0, wm::WS_POPUP | wm::WS_VISIBLE, null_menu, 1920, 1080),
+            (1920, 1080)
+        );
+        assert_eq!(
+            adjust_client_size(1usize as HWND, 0, wm::WS_OVERLAPPEDWINDOW, null_menu, 640, 360),
+            (640, 360)
+        );
+        assert_eq!(
+            adjust_client_size(
+                null_hwnd,
+                0,
+                wm::WS_OVERLAPPEDWINDOW,
+                null_menu,
+                wm::CW_USEDEFAULT,
+                wm::CW_USEDEFAULT,
+            ),
+            (wm::CW_USEDEFAULT, wm::CW_USEDEFAULT)
+        );
+
+        // Overlapped top-level window expands to preserve the exact client area.
+        let (outer_w, outer_h) =
+            adjust_client_size(null_hwnd, 0, wm::WS_OVERLAPPEDWINDOW, null_menu, 1920, 1080);
+        assert!(
+            outer_w > 1920 && outer_h > 1080,
+            "WS_OVERLAPPEDWINDOW must expand outer size past 1920x1080 (got {outer_w}x{outer_h})"
+        );
+        // Verify exact agreement with Win32 AdjustWindowRectEx on 1920x1080.
+        let mut expected = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // SAFETY: `expected` is a valid mutable RECT.
+        assert_ne!(
+            unsafe { wm::AdjustWindowRectEx(&raw mut expected, wm::WS_OVERLAPPEDWINDOW, 0, 0) },
+            0
+        );
+        assert_eq!(
+            (outer_w, outer_h),
+            (expected.right - expected.left, expected.bottom - expected.top)
+        );
     }
 }
 
