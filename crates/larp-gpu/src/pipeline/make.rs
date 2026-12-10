@@ -38,6 +38,46 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// Tracks how many distinct title frames have budget-dropped a pending pipeline.
+/// Multiple `ready()` calls (or concurrent recording threads) in the same frame
+/// count at most once, so an exhausted per-frame wait budget cannot burn all
+/// `LARP_PIPELINE_WAIT_DROPS` retries inside one frame.
+struct FrameDropTracker {
+    count: AtomicU32,
+    last_frame: AtomicU64,
+}
+
+impl FrameDropTracker {
+    const fn new() -> Self {
+        Self { count: AtomicU32::new(0), last_frame: AtomicU64::new(u64::MAX) }
+    }
+
+    /// Returns `(distinct_frames_dropped, already_dropped_in_this_frame)`.
+    fn snapshot(&self, frame: u64) -> (u32, bool) {
+        let count = self.count.load(Ordering::Acquire);
+        let last = self.last_frame.load(Ordering::Acquire);
+        (count, last != u64::MAX && frame <= last)
+    }
+
+    /// Records a budgeted drop in `frame`, advancing `count` at most once per
+    /// distinct title frame.
+    fn record(&self, frame: u64) -> u32 {
+        loop {
+            let prev = self.last_frame.load(Ordering::Acquire);
+            if prev != u64::MAX && frame <= prev {
+                return self.count.load(Ordering::Acquire);
+            }
+            if self
+                .last_frame
+                .compare_exchange_weak(prev, frame, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return self.count.fetch_add(1, Ordering::Release) + 1;
+            }
+        }
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -64,11 +104,11 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// How many budgeted waits have already dropped a draw with this pipeline.
-    /// Once this reaches [`pipeline_wait_drops`] (default `1`), `ready` falls
-    /// through to the full wait path so a one-time draw unknown to
-    /// [`Pending::lasting`] is never lost forever (#335).
-    dropped_count: AtomicU32,
+    /// How many distinct title frames have already budget-dropped a draw with
+    /// this pipeline. Once this reaches [`pipeline_wait_drops`] (default `1`),
+    /// the next distinct frame's `ready` falls through to the full wait path so
+    /// a one-time draw unknown to [`Pending::lasting`] is never lost forever (#335).
+    drops: FrameDropTracker,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -104,7 +144,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_count: AtomicU32::new(0),
+            drops: FrameDropTracker::new(),
             base: None,
         }
     }
@@ -125,7 +165,7 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_count: AtomicU32::new(0),
+            drops: FrameDropTracker::new(),
             base: Some(base.clone()),
         }
     }
@@ -968,10 +1008,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        let (dropped_count, dropped_this_frame) = p.drops.snapshot(frame);
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_count.load(Ordering::Relaxed),
+            dropped_count,
+            dropped_this_frame,
             pipeline_wait_drops(),
             pipeline_wait_budget(),
             quad_variant_waits(),
@@ -985,10 +1027,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
-                    // This pipeline lost a draw to the wait budget; once the count
-                    // reaches `pipeline_wait_drops()` (default 1), the next ask
-                    // waits in full so an unknown one-time draw is never lost forever.
-                    p.dropped_count.fetch_add(1, Ordering::Relaxed);
+                    // This pipeline lost a draw to the wait budget in `frame`;
+                    // count at most once per distinct title frame so repeated
+                    // draws in the same frame cannot burn all `N` drops at once.
+                    p.drops.record(frame);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -1023,6 +1065,7 @@ fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
     dropped_count: u32,
+    dropped_this_frame: bool,
     max_drops: u32,
     budget: Option<Duration>,
     quad_variant_waits: bool,
@@ -1035,7 +1078,9 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && dropped_count < max_drops => BudgetedWait::Wait(d),
+        Some(d) if !lasting && (dropped_this_frame || dropped_count < max_drops) => {
+            BudgetedWait::Wait(d)
+        }
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -3499,26 +3544,29 @@ mod tests {
         for lasting in [false, true] {
             for is_quad in [false, true] {
                 for dropped in [0u32, 1] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped, 1, None, true), BudgetedWait::DefaultPath);
+                    assert_eq!(
+                        budgeted_wait(lasting, is_quad, dropped, false, 1, None, true),
+                        BudgetedWait::DefaultPath
+                    );
                 }
             }
         }
         // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, 0, 1, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, 0, 1, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, 0, false, 1, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, true, 0, false, 1, b, true), BudgetedWait::DefaultPath);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, 0, 1, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, 1, 1, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 0, false, 1, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 1, false, 1, b, true), BudgetedWait::SkipQuadVariant);
         // Normal non-lasting pipelines spend budget once (default max_drops=1), then fall back to DefaultPath.
         assert_eq!(
-            budgeted_wait(false, false, 0, 1, b, true),
+            budgeted_wait(false, false, 0, false, 1, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, 1, 1, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 1, false, 1, b, true), BudgetedWait::DefaultPath);
     }
 
     #[test]
-    fn pipeline_wait_drops_defaults_to_one_and_allows_n_budgeted_timeouts() {
+    fn pipeline_wait_drops_defaults_to_one_and_counts_distinct_frames_not_same_frame_calls() {
         assert_eq!(parse_wait_drops(None), 1);
         assert_eq!(parse_wait_drops(Some("")), 1);
         assert_eq!(parse_wait_drops(Some("0")), 1);
@@ -3527,23 +3575,52 @@ mod tests {
         assert_eq!(parse_wait_drops(Some(" 4 ")), 4);
 
         let b = Some(Duration::from_millis(8));
-        // Default N=1: drop once, then unbounded DefaultPath.
-        assert_eq!(budgeted_wait(false, false, 0, 1, b, false), BudgetedWait::Wait(Duration::from_millis(8)));
-        assert_eq!(budgeted_wait(false, false, 1, 1, b, false), BudgetedWait::DefaultPath);
-
-        // Opt-in N=4: first 4 timeouts use budgeted wait, 5th falls through to DefaultPath.
-        for dropped in 0..4 {
+        // Default N=1: repeated calls in frame 10 stay budgeted and count as 1 frame;
+        // frame 11 falls through to DefaultPath.
+        let t1 = FrameDropTracker::new();
+        for _ in 0..5 {
+            let (count, same_frame) = t1.snapshot(10);
             assert_eq!(
-                budgeted_wait(false, false, dropped, 4, b, false),
+                budgeted_wait(false, false, count, same_frame, 1, b, false),
                 BudgetedWait::Wait(Duration::from_millis(8))
             );
+            assert_eq!(t1.record(10), 1);
         }
-        assert_eq!(budgeted_wait(false, false, 4, 4, b, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(false, false, 5, 4, b, false), BudgetedWait::DefaultPath);
+        let (count, same_frame) = t1.snapshot(11);
+        assert_eq!((count, same_frame), (1, false));
+        assert_eq!(budgeted_wait(false, false, count, same_frame, 1, b, false), BudgetedWait::DefaultPath);
+
+        // Opt-in N=4: repeated draws in the same frame consume only 1 drop;
+        // 4 distinct frames (10..=13) stay budgeted even with multiple draws per frame,
+        // and the 5th distinct frame (14) falls through to DefaultPath.
+        let t4 = FrameDropTracker::new();
+        for (i, frame) in (10u64..14).enumerate() {
+            let expected_after = (i + 1) as u32;
+            for _ in 0..6 {
+                let (count, same_frame) = t4.snapshot(frame);
+                assert_eq!(
+                    budgeted_wait(false, false, count, same_frame, 4, b, false),
+                    BudgetedWait::Wait(Duration::from_millis(8)),
+                    "frame {frame} should remain budgeted across repeated same-frame calls"
+                );
+                assert_eq!(t4.record(frame), expected_after);
+            }
+        }
+        let (count, same_frame) = t4.snapshot(14);
+        assert_eq!((count, same_frame), (4, false));
+        assert_eq!(budgeted_wait(false, false, count, same_frame, 4, b, false), BudgetedWait::DefaultPath);
+
+        // Frame 0 is handled identically (sentinel is u64::MAX, not 0).
+        let t0 = FrameDropTracker::new();
+        assert_eq!(t0.snapshot(0), (0, false));
+        assert_eq!(t0.record(0), 1);
+        assert_eq!(t0.snapshot(0), (1, true));
+        assert_eq!(t0.record(0), 1);
+        assert_eq!(t0.snapshot(1), (1, false));
 
         // Lasting pipelines and unset wait budgets always stay on DefaultPath even with N=4.
-        assert_eq!(budgeted_wait(true, false, 0, 4, b, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(false, false, 0, 4, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, 0, false, 4, b, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 0, false, 4, None, false), BudgetedWait::DefaultPath);
     }
 
     #[test]
@@ -3560,16 +3637,22 @@ mod tests {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
             for dropped in [0u32, 1] {
-                assert_eq!(budgeted_wait(false, true, dropped, 1, budget, false), BudgetedWait::SkipQuadVariant);
+                assert_eq!(
+                    budgeted_wait(false, true, dropped, false, 1, budget, false),
+                    BudgetedWait::SkipQuadVariant
+                );
                 // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped, 1, budget, false), BudgetedWait::DefaultPath);
+                assert_eq!(
+                    budgeted_wait(true, true, dropped, false, 1, budget, false),
+                    BudgetedWait::DefaultPath
+                );
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, 0, 1, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, 0, 1, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, 0, false, 1, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, 0, false, 1, None, false), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, 0, 1, b, false),
+            budgeted_wait(false, false, 0, false, 1, b, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }
