@@ -80,7 +80,15 @@ fn parse_card_heap_mb(raw: Option<&str>) -> (u64, u64, bool) {
         tracing::warn!("LARP_CARD_HEAP_MB: 0 is invalid; keeping default {} MB", HEAP >> 20);
         return (HEAP, MOST, false);
     }
-    let heap = mb.clamp(CARD_HEAP_MIN_MB, CARD_HEAP_MAX_MB) << 20;
+    let clamped = mb.clamp(CARD_HEAP_MIN_MB, CARD_HEAP_MAX_MB);
+    if clamped != mb {
+        tracing::warn!(
+            requested_mb = mb,
+            clamped_mb = clamped,
+            "LARP_CARD_HEAP_MB: {mb} is out of range ({CARD_HEAP_MIN_MB}..={CARD_HEAP_MAX_MB} MiB); clamping to {clamped} MiB"
+        );
+    }
+    let heap = clamped << 20;
     let most = MOST.min(heap / 2);
     (heap, most, true)
 }
@@ -90,9 +98,11 @@ fn card_heap_sizes() -> (u64, u64) {
     *SIZES.get_or_init(|| {
         let (heap, most, overridden) = parse_card_heap_mb(std::env::var("LARP_CARD_HEAP_MB").ok().as_deref());
         if overridden && (heap, most) != (HEAP, MOST) {
+            let most_whole = most >> 20;
+            let most_half = (most & ((1 << 20) - 1)) != 0;
             tracing::info!(
                 heap_mb = heap >> 20,
-                most_mb = most >> 20,
+                most_mb = format_args!("{most_whole}{}", if most_half { ".5" } else { "" }),
                 "placed buffers: Kind::Card heap size overridden via LARP_CARD_HEAP_MB"
             );
         }
@@ -249,7 +259,8 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// has room.
 ///
 /// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
+/// that a creation (a driver call of [`heap_bytes`] — 128 MiB by default, or
+/// `LARP_CARD_HEAP_MB` for [`Kind::Card`]) never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
@@ -587,6 +598,7 @@ mod tests {
         }
         assert_eq!(parse_card_heap_mb(Some("8")), (16 << 20, 8 << 20, true));
         assert_eq!(parse_card_heap_mb(Some("16")), (16 << 20, 8 << 20, true));
+        assert_eq!(parse_card_heap_mb(Some("17")), (17 << 20, (17 << 20) / 2, true));
         assert_eq!(parse_card_heap_mb(Some(" 32 ")), (32 << 20, 16 << 20, true));
         assert_eq!(parse_card_heap_mb(Some("64")), (64 << 20, 32 << 20, true));
         assert_eq!(parse_card_heap_mb(Some("128")), (128 << 20, 32 << 20, true));
