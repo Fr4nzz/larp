@@ -42,37 +42,58 @@ use super::host::{GraphicsState, HostPipeline};
 /// Multiple `ready()` calls (or concurrent recording threads) in the same frame
 /// count at most once, so an exhausted per-frame wait budget cannot burn all
 /// `LARP_PIPELINE_WAIT_DROPS` retries inside one frame.
+///
+/// Packs `(last_frame, count)` into a single `AtomicU64` (`[63:16]` = 48-bit
+/// frame number with `UNSET_FRAME` sentinel, `[15:0]` = 16-bit saturating drop
+/// count) so concurrent `snapshot()` / `record()` calls across frame boundaries
+/// are strictly linearizable.
 struct FrameDropTracker {
-    count: AtomicU32,
-    last_frame: AtomicU64,
+    state: AtomicU64,
 }
 
 impl FrameDropTracker {
+    const COUNT_BITS: u32 = 16;
+    const COUNT_MASK: u64 = (1u64 << Self::COUNT_BITS) - 1;
+    const UNSET_FRAME: u64 = (1u64 << (64 - Self::COUNT_BITS)) - 1;
+    const MAX_FRAME: u64 = Self::UNSET_FRAME - 1;
+    const EMPTY: u64 = Self::UNSET_FRAME << Self::COUNT_BITS;
+
     const fn new() -> Self {
-        Self { count: AtomicU32::new(0), last_frame: AtomicU64::new(u64::MAX) }
+        Self { state: AtomicU64::new(Self::EMPTY) }
+    }
+
+    #[inline]
+    fn pack(frame: u64, count: u16) -> u64 {
+        (frame.min(Self::MAX_FRAME) << Self::COUNT_BITS) | u64::from(count)
+    }
+
+    #[inline]
+    fn unpack(packed: u64) -> (u64, u32) {
+        (packed >> Self::COUNT_BITS, (packed & Self::COUNT_MASK) as u32)
     }
 
     /// Returns `(distinct_frames_dropped, already_dropped_in_this_frame)`.
     fn snapshot(&self, frame: u64) -> (u32, bool) {
-        let count = self.count.load(Ordering::Acquire);
-        let last = self.last_frame.load(Ordering::Acquire);
-        (count, last != u64::MAX && frame <= last)
+        let frame = frame.min(Self::MAX_FRAME);
+        let (last, count) = Self::unpack(self.state.load(Ordering::Acquire));
+        (count, last != Self::UNSET_FRAME && frame <= last)
     }
 
     /// Records a budgeted drop in `frame`, advancing `count` at most once per
     /// distinct title frame.
     fn record(&self, frame: u64) -> u32 {
+        let frame = frame.min(Self::MAX_FRAME);
+        let mut cur = self.state.load(Ordering::Acquire);
         loop {
-            let prev = self.last_frame.load(Ordering::Acquire);
-            if prev != u64::MAX && frame <= prev {
-                return self.count.load(Ordering::Acquire);
+            let (last, count) = Self::unpack(cur);
+            if last != Self::UNSET_FRAME && frame <= last {
+                return count;
             }
-            if self
-                .last_frame
-                .compare_exchange_weak(prev, frame, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return self.count.fetch_add(1, Ordering::Release) + 1;
+            let next_count = (count as u16).saturating_add(1);
+            let next = Self::pack(frame, next_count);
+            match self.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return u32::from(next_count),
+                Err(observed) => cur = observed,
             }
         }
     }
@@ -1078,7 +1099,7 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && (dropped_this_frame || dropped_count < max_drops) => {
+        Some(d) if !lasting && (dropped_this_frame || dropped_count < max_drops.min(u32::from(u16::MAX))) => {
             BudgetedWait::Wait(d)
         }
         _ => BudgetedWait::DefaultPath,
@@ -1086,7 +1107,10 @@ fn budgeted_wait(
 }
 
 fn parse_wait_drops(raw: Option<&str>) -> u32 {
-    raw.and_then(|s| s.trim().parse::<u32>().ok()).filter(|&n| n >= 1).unwrap_or(1)
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(u32::from(u16::MAX)))
+        .unwrap_or(1)
 }
 
 /// Opt-in retry cap (`LARP_PIPELINE_WAIT_DROPS=<N>`) for budgeted waits
@@ -3573,6 +3597,8 @@ mod tests {
         assert_eq!(parse_wait_drops(Some("invalid")), 1);
         assert_eq!(parse_wait_drops(Some("1")), 1);
         assert_eq!(parse_wait_drops(Some(" 4 ")), 4);
+        assert_eq!(parse_wait_drops(Some("100000")), u32::from(u16::MAX));
+        assert_eq!(std::mem::size_of::<FrameDropTracker>(), std::mem::size_of::<AtomicU64>());
 
         let b = Some(Duration::from_millis(8));
         // Default N=1: repeated calls in frame 10 stay budgeted and count as 1 frame;
@@ -3610,7 +3636,7 @@ mod tests {
         assert_eq!((count, same_frame), (4, false));
         assert_eq!(budgeted_wait(false, false, count, same_frame, 4, b, false), BudgetedWait::DefaultPath);
 
-        // Frame 0 is handled identically (sentinel is u64::MAX, not 0).
+        // Frame 0 is handled identically (sentinel is UNSET_FRAME, not 0).
         let t0 = FrameDropTracker::new();
         assert_eq!(t0.snapshot(0), (0, false));
         assert_eq!(t0.record(0), 1);
@@ -3621,6 +3647,139 @@ mod tests {
         // Lasting pipelines and unset wait budgets always stay on DefaultPath even with N=4.
         assert_eq!(budgeted_wait(true, false, 0, false, 4, b, false), BudgetedWait::DefaultPath);
         assert_eq!(budgeted_wait(false, false, 0, false, 4, None, false), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn frame_drop_tracker_multithread_same_frame_misses_and_threshold_transition() {
+        use std::sync::Barrier;
+
+        const THREADS: usize = 8;
+        const MAX_DROPS: u32 = 4;
+        const CALLS_PER_THREAD: usize = 32;
+        let b = Some(Duration::from_millis(8));
+
+        let tracker = Arc::new(FrameDropTracker::new());
+        let start_barrier = Arc::new(Barrier::new(THREADS));
+        let end_barrier = Arc::new(Barrier::new(THREADS));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let tracker = Arc::clone(&tracker);
+            let start_barrier = Arc::clone(&start_barrier);
+            let end_barrier = Arc::clone(&end_barrier);
+            handles.push(std::thread::spawn(move || {
+                // Phase 1: `MAX_DROPS` distinct frames where all render threads repeatedly
+                // miss the same pending PSO concurrently. Every call in frames 100..104 must
+                // stay on the budgeted path and advance the distinct-frame count by exactly 1
+                // per frame.
+                for step in 0..u64::from(MAX_DROPS) {
+                    let frame = 100 + step;
+                    start_barrier.wait();
+                    for _ in 0..CALLS_PER_THREAD {
+                        let (count, same_frame) = tracker.snapshot(frame);
+                        assert_eq!(
+                            budgeted_wait(false, false, count, same_frame, MAX_DROPS, b, false),
+                            BudgetedWait::Wait(Duration::from_millis(8)),
+                            "frame {frame} must stay budgeted across concurrent same-frame misses"
+                        );
+                        let after = tracker.record(frame);
+                        assert_eq!(after, (step + 1) as u32);
+                    }
+                    end_barrier.wait();
+                    assert_eq!(tracker.snapshot(frame), ((step + 1) as u32, true));
+                    assert_eq!(tracker.snapshot(frame + 1), ((step + 1) as u32, false));
+                }
+
+                // Phase 2: on the frame immediately past the threshold (`100 + MAX_DROPS`),
+                // every thread must observe the saturated threshold and take `DefaultPath`.
+                let post_frame = 100 + u64::from(MAX_DROPS);
+                start_barrier.wait();
+                for _ in 0..CALLS_PER_THREAD {
+                    let (count, same_frame) = tracker.snapshot(post_frame);
+                    assert_eq!((count, same_frame), (MAX_DROPS, false));
+                    assert_eq!(
+                        budgeted_wait(false, false, count, same_frame, MAX_DROPS, b, false),
+                        BudgetedWait::DefaultPath,
+                        "frame {post_frame} must fall through to DefaultPath once threshold is met"
+                    );
+                }
+                end_barrier.wait();
+            }));
+        }
+        for h in handles {
+            h.join().expect("stress worker panicked");
+        }
+        assert_eq!(tracker.snapshot(100 + u64::from(MAX_DROPS)), (MAX_DROPS, false));
+
+        // Phase 3: concurrent cross-frame linearizability — `snapshot(f)` racing with
+        // `record(f)` must observe either `(f - 1, false)` or `(f, true)`, never a torn
+        // `(f - 1, true)` or `(f, false)`.
+        const FLIP_FRAMES: u64 = 200;
+        let lin = Arc::new(FrameDropTracker::new());
+        let lin_start = Arc::new(Barrier::new(2));
+        let lin_end = Arc::new(Barrier::new(2));
+        let lin_w = Arc::clone(&lin);
+        let lin_s = Arc::clone(&lin_start);
+        let lin_e = Arc::clone(&lin_end);
+        let writer = std::thread::spawn(move || {
+            for f in 1..=FLIP_FRAMES {
+                lin_s.wait();
+                assert_eq!(lin_w.record(f), f as u32);
+                lin_e.wait();
+            }
+        });
+        for f in 1..=FLIP_FRAMES {
+            lin_start.wait();
+            loop {
+                let obs = lin.snapshot(f);
+                assert!(
+                    obs == ((f - 1) as u32, false) || obs == (f as u32, true),
+                    "torn cross-frame observation at frame {f}: {obs:?}"
+                );
+                if obs.1 {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            lin_end.wait();
+        }
+        writer.join().expect("linearizability writer panicked");
+        assert_eq!(lin.snapshot(FLIP_FRAMES + 1), (FLIP_FRAMES as u32, false));
+
+        // Phase 4: multi-thread stale-frame and forward-frame calls stay monotonic and bounded.
+        const FRAMES: u64 = 64;
+        let flip = Arc::new(FrameDropTracker::new());
+        let gate = Arc::new(Barrier::new(THREADS));
+        let mut flip_handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let flip = Arc::clone(&flip);
+            let gate = Arc::clone(&gate);
+            flip_handles.push(std::thread::spawn(move || {
+                gate.wait();
+                let mut prev_count = 0u32;
+                for frame in 1u64..=FRAMES {
+                    if tid % 2 == 0 {
+                        let c = flip.record(frame);
+                        assert!(c >= prev_count && c <= FRAMES as u32);
+                        prev_count = c;
+                    } else {
+                        let (c, same) = flip.snapshot(frame + 1);
+                        assert!(c >= prev_count && c <= FRAMES as u32);
+                        assert!(!same || c >= 1);
+                        prev_count = c;
+                        // Stale older-frame record must never bump past total distinct frames.
+                        let stale = flip.record(frame.saturating_sub(1).max(1));
+                        assert!(stale >= prev_count && stale <= FRAMES as u32);
+                        prev_count = stale;
+                    }
+                }
+            }));
+        }
+        for h in flip_handles {
+            h.join().expect("cross-frame worker panicked");
+        }
+        let (final_count, _) = flip.snapshot(FRAMES + 1);
+        assert!(final_count >= 1 && final_count <= FRAMES as u32);
     }
 
     #[test]
